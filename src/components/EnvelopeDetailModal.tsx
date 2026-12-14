@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
-import { X, ArrowUpRight, CheckCircle2, Clock } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { X, ArrowUpRight, CheckCircle2 } from 'lucide-react';
 import { getEnvelopeDetail } from '@/app/envelope/actions';
 import type { EnvelopeDetail } from '@/app/envelope/actions';
 
@@ -13,38 +13,45 @@ interface Props {
   onClose: () => void;
 }
 
-export default function EnvelopeDetailModal({ 
-  allocationId, 
-  allocationName, 
-  initialBalance, 
-  showBalances = true, 
-  onClose 
+export default function EnvelopeDetailModal({
+  allocationId,
+  allocationName,
+  initialBalance,
+  showBalances = true,
+  onClose,
 }: Props) {
-  const [detail, setDetail] = useState<EnvelopeDetail | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loadedResult, setLoadedResult] = useState<{
+    id: string;
+    data: EnvelopeDetail | null;
+  } | null>(null);
   const [tab, setTab] = useState<'ACTIVE' | 'SETTLED'>('ACTIVE');
 
-  const fetchDetail = useCallback(async (id: string) => {
-    setLoading(true);
-    try {
-      const data = await getEnvelopeDetail(id);
-      setDetail(data);
-      // If no active lends but has settled, stay on active or switch if needed
-      setTab('ACTIVE');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    if (allocationId) {
-      fetchDetail(allocationId);
-    } else {
-      setDetail(null);
-    }
-  }, [allocationId, fetchDetail]);
+    if (!allocationId) return;
+    let cancelled = false;
+
+    getEnvelopeDetail(allocationId)
+      .then((data) => {
+        if (!cancelled) {
+          setLoadedResult({ id: allocationId, data });
+          setTab('ACTIVE');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLoadedResult({ id: allocationId, data: null });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [allocationId]);
 
   if (!allocationId) return null;
+
+  const loading = loadedResult?.id !== allocationId;
+  const detail = loadedResult?.id === allocationId ? loadedResult.data : null;
 
   const formatMoney = (n: number) => {
     if (!showBalances) return '****';
@@ -53,7 +60,11 @@ export default function EnvelopeDetailModal({
 
   const formatDate = (iso: string) => {
     if (!iso) return '';
-    return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    return new Date(iso).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
   };
 
   const currentBal = detail ? detail.currentBalance : (initialBalance ?? 0);
@@ -67,7 +78,7 @@ export default function EnvelopeDetailModal({
     >
       <div
         className="w-full max-w-md bg-neutral-950 border border-neutral-800 rounded-t-3xl flex flex-col max-h-[88dvh] animate-in slide-in-from-bottom duration-300 shadow-2xl"
-        onClick={e => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
       >
         {/* Drag handle */}
         <div className="flex justify-center pt-3 pb-1">
@@ -77,10 +88,15 @@ export default function EnvelopeDetailModal({
         {/* Header */}
         <div className="flex items-center justify-between px-6 pt-3 pb-4 border-b border-neutral-900">
           <div>
-            <span className="text-[10px] text-neutral-500 uppercase tracking-widest font-bold">Envelope Details</span>
-            <h2 className="text-xl font-bold tracking-tight text-white">{detail?.name || allocationName}</h2>
+            <span className="text-[10px] text-neutral-500 uppercase tracking-widest font-bold">
+              Envelope Details
+            </span>
+            <h2 className="text-xl font-bold tracking-tight text-white">
+              {detail?.name || allocationName}
+            </h2>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="p-2 bg-neutral-900 hover:bg-neutral-800 active:scale-95 rounded-full text-neutral-400 hover:text-white transition-all"
             aria-label="Close"
@@ -91,7 +107,7 @@ export default function EnvelopeDetailModal({
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto px-6 py-5 flex flex-col gap-5">
-          {loading && !detail && (
+          {loading && (
             <div className="flex flex-col gap-4 animate-pulse">
               <div className="h-28 bg-neutral-900 rounded-2xl" />
               <div className="grid grid-cols-2 gap-3">
@@ -102,7 +118,7 @@ export default function EnvelopeDetailModal({
             </div>
           )}
 
-          {detail && (
+          {!loading && detail && (
             <>
               {/* PRIMARY CARD: Actually Supposed To Be */}
               <div className="bg-gradient-to-br from-neutral-900 to-neutral-900/60 border border-neutral-800 rounded-3xl p-5 flex flex-col gap-1.5 shadow-lg relative overflow-hidden">
@@ -124,7 +140,8 @@ export default function EnvelopeDetailModal({
                 <p className="text-[11px] text-neutral-500 font-medium mt-1">
                   {detail.totalOutstandingLent > 0 ? (
                     <>
-                      Current (₱{formatMoney(detail.currentBalance)}) + Lent Out (₱{formatMoney(detail.totalOutstandingLent)})
+                      Current (₱{formatMoney(detail.currentBalance)}) + Lent Out (₱
+                      {formatMoney(detail.totalOutstandingLent)})
                     </>
                   ) : (
                     'No money lent out. Full balance available.'
@@ -138,19 +155,30 @@ export default function EnvelopeDetailModal({
                   <span className="text-[10px] text-neutral-500 uppercase tracking-widest font-semibold">
                     Current Balance
                   </span>
-                  <span className={`text-lg font-bold ${currentBal < 0 ? 'text-red-400' : 'text-white'}`}>
+                  <span
+                    className={`text-lg font-bold ${
+                      currentBal < 0 ? 'text-red-400' : 'text-white'
+                    }`}
+                  >
                     {currentBal < 0 && showBalances ? '-' : ''}₱{formatMoney(Math.abs(currentBal))}
                   </span>
                 </div>
 
                 <div className="bg-neutral-900/80 border border-neutral-800/80 rounded-2xl p-4 flex flex-col gap-1">
                   <div className="flex items-center gap-1 text-neutral-500">
-                    <ArrowUpRight size={12} className={detail.totalOutstandingLent > 0 ? 'text-orange-400' : ''} />
+                    <ArrowUpRight
+                      size={12}
+                      className={detail.totalOutstandingLent > 0 ? 'text-orange-400' : ''}
+                    />
                     <span className="text-[10px] uppercase tracking-widest font-semibold">
                       Total Lent Out
                     </span>
                   </div>
-                  <span className={`text-lg font-bold ${detail.totalOutstandingLent > 0 ? 'text-orange-400' : 'text-neutral-400'}`}>
+                  <span
+                    className={`text-lg font-bold ${
+                      detail.totalOutstandingLent > 0 ? 'text-orange-400' : 'text-neutral-400'
+                    }`}
+                  >
                     ₱{formatMoney(detail.totalOutstandingLent)}
                   </span>
                 </div>
@@ -169,7 +197,9 @@ export default function EnvelopeDetailModal({
                         type="button"
                         onClick={() => setTab('ACTIVE')}
                         className={`px-2.5 py-1 rounded-md transition-colors ${
-                          tab === 'ACTIVE' ? 'bg-neutral-800 text-white' : 'text-neutral-500 hover:text-neutral-300'
+                          tab === 'ACTIVE'
+                            ? 'bg-neutral-800 text-white'
+                            : 'text-neutral-500 hover:text-neutral-300'
                         }`}
                       >
                         Active ({activeList.length})
@@ -178,7 +208,9 @@ export default function EnvelopeDetailModal({
                         type="button"
                         onClick={() => setTab('SETTLED')}
                         className={`px-2.5 py-1 rounded-md transition-colors ${
-                          tab === 'SETTLED' ? 'bg-neutral-800 text-white' : 'text-neutral-500 hover:text-neutral-300'
+                          tab === 'SETTLED'
+                            ? 'bg-neutral-800 text-white'
+                            : 'text-neutral-500 hover:text-neutral-300'
                         }`}
                       >
                         Paid ({settledList.length})
@@ -200,7 +232,7 @@ export default function EnvelopeDetailModal({
                       </div>
                     ) : (
                       <div className="flex flex-col gap-2">
-                        {activeList.map(item => (
+                        {activeList.map((item) => (
                           <div
                             key={item.transaction_id}
                             className="bg-neutral-900/90 border border-neutral-800/70 rounded-2xl p-4 flex items-center justify-between"
@@ -215,7 +247,8 @@ export default function EnvelopeDetailModal({
                               </span>
                               {item.returnedAmount > 0 && (
                                 <span className="text-[10px] text-neutral-500">
-                                  ₱{formatMoney(item.returnedAmount)} repaid of ₱{formatMoney(item.originalAmount)}
+                                  ₱{formatMoney(item.returnedAmount)} repaid of ₱
+                                  {formatMoney(item.originalAmount)}
                                 </span>
                               )}
                             </div>
@@ -238,7 +271,7 @@ export default function EnvelopeDetailModal({
                 {/* SETTLED LENDS TAB */}
                 {tab === 'SETTLED' && (
                   <div className="flex flex-col gap-2">
-                    {settledList.map(item => (
+                    {settledList.map((item) => (
                       <div
                         key={item.transaction_id}
                         className="bg-neutral-900/40 border border-neutral-800/40 rounded-2xl p-4 flex items-center justify-between opacity-80"

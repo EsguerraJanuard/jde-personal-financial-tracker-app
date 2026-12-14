@@ -1,195 +1,147 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { deleteTransaction } from '@/app/transaction/delete';
 import { fetchHistoryTransactions } from '@/app/transaction/history';
+import { formatTransactionDisplay } from '@/lib/formatTransaction';
+import type { TransactionRecord } from '@/types/ledger';
 import { ArrowLeft, Search, Trash2 } from 'lucide-react';
 import Link from 'next/link';
 import TransactionDetailsModal from './TransactionDetailsModal';
 
-// Interfaces for strict typing
-interface LedgerEntry {
-  amount: number;
-  wallets?: { name: string; group_type?: string } | { name: string; group_type?: string }[];
-  allocations?: { name: string } | { name: string }[];
+interface LoadedHistoryState {
+  filter: string;
+  transactions: TransactionRecord[];
+  reversedIds: string[];
 }
 
-interface Transaction {
-  id: string;
-  type: string;
-  description: string;
-  created_at: string;
-  wallet_ledger: LedgerEntry[];
-  allocation_ledger: LedgerEntry[];
+function getMonthBounds(filter: string): { startIso: string; endIso: string } | undefined {
+  if (!filter) return undefined;
+  const [year, month] = filter.split('-');
+  const start = new Date(Number(year), Number(month) - 1, 1, 0, 0, 0, 0);
+  const end = new Date(Number(year), Number(month), 0, 23, 59, 59, 999);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return undefined;
+  return { startIso: start.toISOString(), endIso: end.toISOString() };
 }
 
 export default function HistoryClient() {
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedData, setLoadedData] = useState<LoadedHistoryState | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [monthFilter, setMonthFilter] = useState('');
-  
+
   const [txToDelete, setTxToDelete] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [selectedTx, setSelectedTx] = useState<Transaction | null>(null);
+  const [selectedTx, setSelectedTx] = useState<TransactionRecord | null>(null);
+
+  const requestSeqRef = useRef(0);
+
+  const refreshTransactions = useCallback(async (filter: string) => {
+    const seq = ++requestSeqRef.current;
+    try {
+      const data = await fetchHistoryTransactions(filter, getMonthBounds(filter));
+      if (seq === requestSeqRef.current) {
+        setLoadedData({
+          filter,
+          transactions: data.transactions,
+          reversedIds: data.reversedIds,
+        });
+      }
+    } catch (error) {
+      if (seq === requestSeqRef.current) {
+        console.error('Error fetching transactions:', error);
+      }
+    }
+  }, []);
 
   useEffect(() => {
-    fetchTransactions();
+    let cancelled = false;
+    const seq = ++requestSeqRef.current;
+
+    fetchHistoryTransactions(monthFilter, getMonthBounds(monthFilter))
+      .then((data) => {
+        if (!cancelled && seq === requestSeqRef.current) {
+          setLoadedData({
+            filter: monthFilter,
+            transactions: data.transactions,
+            reversedIds: data.reversedIds,
+          });
+        }
+      })
+      .catch((error) => {
+        if (!cancelled && seq === requestSeqRef.current) {
+          console.error('Error fetching transactions:', error);
+          setLoadedData((prev) => ({
+            filter: monthFilter,
+            transactions: prev?.transactions || [],
+            reversedIds: prev?.reversedIds || [],
+          }));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [monthFilter]);
 
-  const fetchTransactions = async () => {
-    setLoading(true);
-    try {
-      const data = await fetchHistoryTransactions(monthFilter);
-      if (data) setTransactions(data as unknown as Transaction[]);
-    } catch (error) {
-      console.error("Error fetching transactions:", error);
-    }
-    setLoading(false);
-  };
+  const loading = loadedData === null || loadedData.filter !== monthFilter;
 
   const confirmDelete = async () => {
     if (!txToDelete) return;
     setIsDeleting(true);
     try {
       await deleteTransaction(txToDelete);
-      
-      // We don't remove it visually, we let a re-fetch happen or we manually inject a mocked reversal
-      // To keep it perfectly synced, refetching is safest for double-entry updates
-      await fetchTransactions();
-      
+      await refreshTransactions(monthFilter);
       setTxToDelete(null);
       setSelectedTx(null);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      alert('Failed to delete: ' + err.message); 
+      alert('Failed to delete: ' + (err instanceof Error ? err.message : 'Unknown error'));
     } finally {
       setIsDeleting(false);
     }
   };
 
-  const formatTx = (tx: Transaction) => {
-    let amount = 0;
-    let sign = '';
-    let color = 'text-white';
-    let title = tx.description || tx.type.replace(/_/g, ' ');
-
-    const wFrom = tx.wallet_ledger?.find(l => l.amount < 0);
-    const wTo = tx.wallet_ledger?.find(l => l.amount > 0);
-    
-    // Safely unwrap Vercel array types for wallets
-    const sWallet: any = Array.isArray(wFrom?.wallets) ? wFrom?.wallets[0] : wFrom?.wallets;
-    const dWallet: any = Array.isArray(wTo?.wallets) ? wTo?.wallets[0] : wTo?.wallets;
-
-    // 1. Broad Semantic Interception for Debt offsets
-    const isBorrowOffset = tx.allocation_ledger?.some(l => {
-       const allocName = Array.isArray(l.allocations) ? l.allocations[0]?.name : l.allocations?.name;
-       return (allocName || '').includes('Borrowed');
-    });
-    const isLendOffset = tx.allocation_ledger?.some(l => {
-       const allocName = Array.isArray(l.allocations) ? l.allocations[0]?.name : l.allocations?.name;
-       return (allocName || '').includes('Lent');
-    });
-    
-    // 2. DECOUPLING LOGIC: Explicitly identify if the destination or source is a human contact
-    const isLentToPerson = dWallet?.group_type === 'Utang Sakin (Receivable)';
-    const isBorrowedFromPerson = sWallet?.group_type === 'Utang Ko (Payable)';
-
-    // 3. Resolve Core Transaction Title and Colors
-    if (isBorrowOffset || tx.type === 'BORROW' || isBorrowedFromPerson) {
-       amount = wTo ? wTo.amount : (wFrom ? Math.abs(wFrom.amount) : 0);
-       color = 'text-green-500';
-       sign = '+';
-       if (!tx.description) title = 'Borrow';
-    } else if (isLendOffset || tx.type === 'LEND' || isLentToPerson) {
-       amount = wFrom ? Math.abs(wFrom.amount) : (wTo ? wTo.amount : 0);
-       color = 'text-red-500'; // Decoupled from blue transfer color
-       sign = '-';
-       if (!tx.description) title = 'Lent';
-    } else if (tx.type === 'INCOME_SPLIT' || tx.type === 'INCOME_DIRECT') {
-       const w = tx.wallet_ledger?.find(l => l.amount > 0);
-       amount = w ? w.amount : 0;
-       color = 'text-green-500';
-       sign = '+';
-       if (!tx.description) title = tx.type === 'INCOME_SPLIT' ? 'Split Income' : 'Direct Income';
-     } else if (tx.type === 'MANUAL_ADJUSTMENT') {
-       const wPos = tx.wallet_ledger?.find(l => l.amount > 0);
-       const wNeg = tx.wallet_ledger?.find(l => l.amount < 0);
-       if (wNeg && !wPos) {
-         amount = Math.abs(wNeg.amount);
-         color = 'text-orange-400';
-         sign = '-';
-         if (!tx.description) title = 'Balance Adjustment';
-       } else {
-         amount = wPos ? wPos.amount : 0;
-         color = 'text-green-500';
-         sign = '+';
-         if (!tx.description) title = 'Direct Income';
-       }
-     } else if (tx.type === 'EXPENSE') {
-       const w = tx.wallet_ledger?.find(l => l.amount < 0);
-       amount = w ? Math.abs(w.amount) : 0;
-       color = 'text-white';
-       sign = '-';
-       if (!tx.description) title = 'Expense';
-    } else if (tx.type === 'SETTLE_DEBT') {
-       amount = wFrom ? Math.abs(wFrom.amount) : (wTo ? wTo.amount : 0);
-       color = 'text-red-500';
-       sign = '-';
-       if (!tx.description) title = 'Settle Debt';
-    } else if (tx.type === 'DEBT_COLLECTION') {
-       amount = wTo ? wTo.amount : (wFrom ? Math.abs(wFrom.amount) : 0);
-       color = 'text-green-500';
-       sign = '+';
-       if (!tx.description) title = 'Debt Collection';
-    } else if (tx.type === 'TRANSFER') {
-       const aFrom = tx.allocation_ledger?.find(l => l.amount < 0);
-       const aTo = tx.allocation_ledger?.find(l => l.amount > 0);
-
-       const hasWalletMovement = !!(wFrom || wTo);
-       const hasEnvelopeMovement = !!(aFrom || aTo);
-
-       if (hasWalletMovement) {
-           amount = wFrom ? Math.abs(wFrom.amount) : (wTo ? wTo.amount : 0);
-           color = 'text-blue-500';
-           if (!tx.description) title = 'Wallet Transfer';
-       } else if (hasEnvelopeMovement) {
-           amount = aFrom ? Math.abs(aFrom.amount) : (aTo ? aTo.amount : 0);
-           color = 'text-purple-400'; 
-           if (!tx.description) title = 'Envelope Transfer';
-       }
-    }
-
-    return { title, amount, sign, color };
-  };
+  const reversedIds = useMemo(
+    () => new Set(loadedData?.reversedIds || []),
+    [loadedData]
+  );
 
   const filteredTransactions = useMemo(() => {
-    return transactions.filter(tx => {
-      if (!searchQuery) return true;
-      const searchLower = searchQuery.toLowerCase();
-      const title = (tx.description || tx.type.replace(/_/g, ' ')).toLowerCase();
-      return title.includes(searchLower);
-    });
-  }, [transactions, searchQuery]);
+    const transactions = loadedData?.transactions || [];
+    if (!searchQuery.trim()) return transactions;
+    const searchLower = searchQuery.trim().toLowerCase();
 
-  // Dynamically map UUIDs of successfully reversed transactions to hide their delete buttons
-  const reversedIds = useMemo(() => {
-    const ids = new Set<string>();
-    transactions.forEach(tx => {
-      if (tx.description?.startsWith('[REVERSAL] ')) {
-        const parts = tx.description.split(' ');
-        if (parts.length > 1) {
-          ids.add(parts[1]); // The embedded UUID of the original transaction
-        }
-      }
+    return transactions.filter((tx) => {
+      const display = formatTransactionDisplay(tx);
+      const allocNames = (tx.allocation_ledger || [])
+        .map((l) => (Array.isArray(l.allocations) ? l.allocations[0]?.name : l.allocations?.name) || '')
+        .join(' ');
+
+      const haystack = [
+        display.historyTitle,
+        display.typeLabel,
+        tx.description || '',
+        display.personName,
+        display.fromWallet,
+        display.toWallet,
+        allocNames,
+      ]
+        .join(' ')
+        .toLowerCase();
+
+      return haystack.includes(searchLower);
     });
-    return ids;
-  }, [transactions]);
+  }, [loadedData, searchQuery]);
 
   return (
     <div className="flex flex-col h-full min-h-screen bg-black">
       <header className="flex items-center gap-4 p-5 border-b border-neutral-900 sticky top-0 bg-black/80 backdrop-blur-md z-10">
-        <Link href="/" className="p-2 -ml-2 bg-neutral-900 rounded-full active:scale-95 transition-transform"><ArrowLeft size={20} /></Link>
+        <Link
+          href="/"
+          className="p-2 -ml-2 bg-neutral-900 rounded-full active:scale-95 transition-transform"
+        >
+          <ArrowLeft size={20} />
+        </Link>
         <h1 className="font-semibold text-lg flex-1">Transaction History</h1>
       </header>
 
@@ -197,20 +149,20 @@ export default function HistoryClient() {
         <div className="flex gap-3">
           <div className="relative flex-1">
             <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-neutral-500" size={16} />
-            <input 
-              type="text" 
+            <input
+              type="text"
               placeholder="Search..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full bg-neutral-900 rounded-xl pl-11 pr-4 py-3.5 text-sm outline-none focus:ring-1 focus:ring-neutral-700 transition-shadow"
             />
           </div>
-          <input 
-             type="month"
-             value={monthFilter}
-             onChange={(e) => setMonthFilter(e.target.value)}
-             style={{ colorScheme: 'dark' }}
-             className="bg-neutral-900 rounded-xl px-4 py-3.5 text-sm text-neutral-300 outline-none w-[130px] border border-transparent focus:border-neutral-700"
+          <input
+            type="month"
+            value={monthFilter}
+            onChange={(e) => setMonthFilter(e.target.value)}
+            style={{ colorScheme: 'dark' }}
+            className="bg-neutral-900 rounded-xl px-4 py-3.5 text-sm text-neutral-300 outline-none w-[130px] border border-transparent focus:border-neutral-700"
           />
         </div>
 
@@ -218,32 +170,59 @@ export default function HistoryClient() {
           {loading ? (
             <div className="text-center py-10 text-neutral-500 text-sm font-medium">Loading...</div>
           ) : filteredTransactions.length === 0 ? (
-            <div className="text-center py-10 text-neutral-500 text-sm font-medium">No transactions found.</div>
+            <div className="text-center py-10 text-neutral-500 text-sm font-medium">
+              No transactions found.
+            </div>
           ) : (
             filteredTransactions.map((tx) => {
-              const { title, amount, sign, color } = formatTx(tx);
+              const display = formatTransactionDisplay(tx);
               const dateObj = new Date(tx.created_at);
-              const dateStr = dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-              const timeStr = dateObj.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+              const dateStr = dateObj.toLocaleDateString('en-US', {
+                month: 'short',
+                day: 'numeric',
+                year: 'numeric',
+              });
+              const timeStr = dateObj.toLocaleTimeString('en-US', {
+                hour: 'numeric',
+                minute: '2-digit',
+              });
+              const canDelete = !display.isReversed && !reversedIds.has(tx.id);
 
               return (
-                <div 
-                  key={tx.id} 
+                <div
+                  key={tx.id}
                   onClick={() => setSelectedTx(tx)}
                   className="flex justify-between items-center bg-neutral-900/40 border border-neutral-800/80 rounded-3xl p-5 relative group overflow-hidden cursor-pointer hover:bg-neutral-800/40 transition-colors active:scale-95"
                 >
                   <div className="flex flex-col gap-1 pr-4">
-                    <span className="text-sm font-bold capitalize truncate max-w-[180px] text-white tracking-wide">{title}</span>
-                    <span className="text-[10px] text-neutral-500 font-semibold tracking-wider uppercase">{dateStr} • {timeStr}</span>
-                  </div>
-                  
-                  <div className="flex items-center gap-4">
-                    <span className={`text-lg font-bold tracking-tight ${color}`}>
-                      {sign}₱{amount.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                    <span
+                      className={`text-sm font-bold capitalize truncate max-w-[180px] tracking-wide ${
+                        display.isReversed ? 'text-red-400' : 'text-white'
+                      }`}
+                    >
+                      {display.historyTitle}
                     </span>
-                    
-                    {!tx.description?.startsWith('[REVERSAL]') && !reversedIds.has(tx.id) && (
-                      <button 
+                    <span className="text-[10px] text-neutral-500 font-semibold tracking-wider uppercase">
+                      {dateStr} • {timeStr}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-4">
+                    <span
+                      className={`text-lg font-bold tracking-tight ${
+                        display.isReversed ? 'text-red-500/60 line-through' : display.displayColor
+                      }`}
+                    >
+                      {display.displaySign}₱
+                      {display.displayAmount.toLocaleString('en-US', {
+                        minimumFractionDigits: 0,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+
+                    {canDelete && (
+                      <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           setTxToDelete(tx.id);
@@ -271,21 +250,24 @@ export default function HistoryClient() {
               </div>
               <h3 className="text-xl font-semibold mb-1 tracking-tight">Delete Transaction?</h3>
               <p className="text-neutral-400 text-xs px-2">
-                This will automatically reverse its effect on your wallet and envelope balances. This action cannot be undone.
+                This will automatically reverse its effect on your wallet and envelope balances. This
+                action cannot be undone.
               </p>
             </div>
 
             <div className="flex gap-3 mt-2">
-              <button 
-                onClick={() => setTxToDelete(null)} 
+              <button
+                type="button"
+                onClick={() => setTxToDelete(null)}
                 disabled={isDeleting}
                 className="flex-1 py-3.5 rounded-xl font-semibold text-sm text-neutral-400 bg-neutral-800 hover:text-white transition-colors active:scale-95"
               >
                 Cancel
               </button>
-              <button 
-                onClick={confirmDelete} 
-                disabled={isDeleting} 
+              <button
+                type="button"
+                onClick={confirmDelete}
+                disabled={isDeleting}
                 className="flex-1 py-3.5 rounded-xl font-bold text-sm text-white bg-red-600 hover:bg-red-500 transition-colors active:scale-95"
               >
                 {isDeleting ? 'Deleting...' : 'Delete'}
@@ -295,14 +277,15 @@ export default function HistoryClient() {
         </div>
       )}
 
-      <TransactionDetailsModal 
-        tx={selectedTx} 
+      <TransactionDetailsModal
+        tx={selectedTx}
+        isAlreadyReversed={selectedTx ? reversedIds.has(selectedTx.id) : false}
         onClose={(deleted?: boolean) => {
-          if (deleted && selectedTx) {
-            setTransactions(prev => prev.filter(t => t.id !== selectedTx.id));
-          }
           setSelectedTx(null);
-        }} 
+          if (deleted) {
+            void refreshTransactions(monthFilter);
+          }
+        }}
       />
     </div>
   );
