@@ -15,6 +15,11 @@ interface LoadedHistoryState {
   reversedIds: string[];
 }
 
+interface HistoryClientProps {
+  initialTransactions?: TransactionRecord[];
+  initialReversedIds?: string[];
+}
+
 function getMonthBounds(filter: string): { startIso: string; endIso: string } | undefined {
   if (!filter) return undefined;
   const [year, month] = filter.split('-');
@@ -24,8 +29,21 @@ function getMonthBounds(filter: string): { startIso: string; endIso: string } | 
   return { startIso: start.toISOString(), endIso: end.toISOString() };
 }
 
-export default function HistoryClient() {
-  const [loadedData, setLoadedData] = useState<LoadedHistoryState | null>(null);
+export default function HistoryClient({
+  initialTransactions,
+  initialReversedIds,
+}: HistoryClientProps) {
+  const hasInitialData = initialTransactions !== undefined;
+  const [loadedData, setLoadedData] = useState<LoadedHistoryState | null>(() =>
+    hasInitialData
+      ? {
+          filter: '',
+          transactions: initialTransactions,
+          reversedIds: initialReversedIds || [],
+        }
+      : null
+  );
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [monthFilter, setMonthFilter] = useState('');
 
@@ -34,9 +52,11 @@ export default function HistoryClient() {
   const [selectedTx, setSelectedTx] = useState<TransactionRecord | null>(null);
 
   const requestSeqRef = useRef(0);
+  const skipInitialFetchRef = useRef(hasInitialData);
 
   const refreshTransactions = useCallback(async (filter: string) => {
     const seq = ++requestSeqRef.current;
+    setFetchError(null);
     try {
       const data = await fetchHistoryTransactions(filter, getMonthBounds(filter));
       if (seq === requestSeqRef.current) {
@@ -49,17 +69,25 @@ export default function HistoryClient() {
     } catch (error) {
       if (seq === requestSeqRef.current) {
         console.error('Error fetching transactions:', error);
+        setFetchError(error instanceof Error ? error.message : 'Failed to load transactions.');
       }
     }
   }, []);
 
   useEffect(() => {
+    if (skipInitialFetchRef.current && monthFilter === '') {
+      skipInitialFetchRef.current = false;
+      return;
+    }
+    skipInitialFetchRef.current = false;
+
     let cancelled = false;
     const seq = ++requestSeqRef.current;
 
     fetchHistoryTransactions(monthFilter, getMonthBounds(monthFilter))
       .then((data) => {
         if (!cancelled && seq === requestSeqRef.current) {
+          setFetchError(null);
           setLoadedData({
             filter: monthFilter,
             transactions: data.transactions,
@@ -70,6 +98,7 @@ export default function HistoryClient() {
       .catch((error) => {
         if (!cancelled && seq === requestSeqRef.current) {
           console.error('Error fetching transactions:', error);
+          setFetchError(error instanceof Error ? error.message : 'Failed to load transactions.');
           setLoadedData((prev) => ({
             filter: monthFilter,
             transactions: prev?.transactions || [],
@@ -83,7 +112,7 @@ export default function HistoryClient() {
     };
   }, [monthFilter]);
 
-  const loading = loadedData === null || loadedData.filter !== monthFilter;
+  const loading = (loadedData === null || loadedData.filter !== monthFilter) && !fetchError;
 
   const confirmDelete = async () => {
     if (!txToDelete) return;
@@ -167,7 +196,18 @@ export default function HistoryClient() {
         </div>
 
         <div className="flex flex-col gap-3 pb-10">
-          {loading ? (
+          {fetchError ? (
+            <div className="flex flex-col items-center gap-3 py-10 text-center">
+              <p className="text-red-400 text-sm font-medium">{fetchError}</p>
+              <button
+                type="button"
+                onClick={() => void refreshTransactions(monthFilter)}
+                className="px-4 py-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-xs font-semibold text-white transition-colors active:scale-95"
+              >
+                Retry
+              </button>
+            </div>
+          ) : loading ? (
             <div className="text-center py-10 text-neutral-500 text-sm font-medium">Loading...</div>
           ) : filteredTransactions.length === 0 ? (
             <div className="text-center py-10 text-neutral-500 text-sm font-medium">

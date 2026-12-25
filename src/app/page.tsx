@@ -22,7 +22,7 @@ export default async function Home() {
         wallet_ledger ( amount, wallets ( name, group_type ) ),
         allocation_ledger ( amount, allocation_id, allocations ( name ) )
       `)
-      .neq('description', 'Initial System Seeding')
+      .or('description.is.null,description.neq.Initial System Seeding')
       .order('created_at', { ascending: false })
       .limit(3),
     supabase.from('transactions').select('description').like('description', '[REVERSAL] %'),
